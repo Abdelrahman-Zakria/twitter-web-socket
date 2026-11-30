@@ -533,6 +533,158 @@ server.listen(PORT, () => {
   console.log(`🌐 HTTP Server listening on port ${PORT}`);
 });
 
+/**
+ * Riyadh Azan Push Notification Scheduler (Umm Al-Qura method=4)
+ * Sends FCM push notifications with custom `allahu_akbar_short` Azan sound
+ * to `all_users` at exact Riyadh prayer times (Fajr, Dhuhr, Asr, Maghrib, Isha).
+ */
+const RIYADH_PRAYERS = [
+  { key: 'Fajr', nameAr: 'الفجر' },
+  { key: 'Dhuhr', nameAr: 'الظهر' },
+  { key: 'Asr', nameAr: 'العصر' },
+  { key: 'Maghrib', nameAr: 'المغرب' },
+  { key: 'Isha', nameAr: 'العشاء' },
+];
+
+let cachedAzanDate = null; // YYYY-MM-DD in Asia/Riyadh
+let cachedPrayerTimings = null; // { Fajr: '04:57', ... }
+const sentAzanKeys = new Set();
+
+function getRiyadhNowParts() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Riyadh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+
+  const map = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  return {
+    yyyy: map.year,
+    mm: map.month,
+    dd: map.day,
+    dateKey: `${map.year}-${map.month}-${map.day}`,
+    hhmm: `${map.hour}:${map.minute}`,
+  };
+}
+
+async function fetchRiyadhPrayerTimings(dd, mm, yyyy) {
+  const url = `https://api.aladhan.com/v1/timings/${dd}-${mm}-${yyyy}?latitude=24.7136&longitude=46.6753&method=4`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Aladhan API HTTP ${res.status}`);
+  }
+  const json = await res.json();
+  const timings = json?.data?.timings;
+  if (!timings) {
+    throw new Error('Missing timings in Aladhan API response');
+  }
+
+  const cleaned = {};
+  for (const p of RIYADH_PRAYERS) {
+    const raw = String(timings[p.key] || '').trim();
+    // Strip optional timezone suffix e.g. "04:57 (AST)" -> "04:57"
+    const match = raw.match(/^(\d{2}:\d{2})/);
+    if (match) {
+      cleaned[p.key] = match[1];
+    }
+  }
+  return cleaned;
+}
+
+async function checkAndSendRiyadhAzan() {
+  try {
+    const { yyyy, mm, dd, dateKey, hhmm } = getRiyadhNowParts();
+
+    if (cachedAzanDate !== dateKey || !cachedPrayerTimings) {
+      cachedPrayerTimings = await fetchRiyadhPrayerTimings(dd, mm, yyyy);
+      cachedAzanDate = dateKey;
+      // Clear previous day's in-memory keys
+      for (const k of Array.from(sentAzanKeys)) {
+        if (!k.startsWith(dateKey)) sentAzanKeys.delete(k);
+      }
+      console.log(`🕌 Loaded Riyadh prayer times for ${dateKey}:`, cachedPrayerTimings);
+    }
+
+    for (const prayer of RIYADH_PRAYERS) {
+      const prayerTime = cachedPrayerTimings[prayer.key];
+      if (!prayerTime || prayerTime !== hhmm) continue;
+
+      const dedupeKey = `${dateKey}_${prayer.key}`;
+      if (sentAzanKeys.has(dedupeKey)) continue;
+      sentAzanKeys.add(dedupeKey);
+
+      // Atomic Firestore lock so restarts or multiple instances never send duplicate Azan
+      const lockRef = db.collection('azan_dispatch_log').doc(dedupeKey);
+      try {
+        await lockRef.create({
+          date: dateKey,
+          prayer: prayer.key,
+          prayerAr: prayer.nameAr,
+          timeRiyadh: prayerTime,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      } catch (lockErr) {
+        // Code 6 = ALREADY_EXISTS in Firestore gRPC
+        if (lockErr.code === 6 || String(lockErr.message || '').includes('ALREADY_EXISTS')) {
+          console.log(`⏭️ Azan already dispatched for ${dedupeKey}, skipping.`);
+          continue;
+        }
+        throw lockErr;
+      }
+
+      const title = `حان الآن موعد أذان ${prayer.nameAr} بتوقيت الرياض`;
+      const body = `حيّ على الصلاة — موعد أذان ${prayer.nameAr} الآن حسب توقيت مدينة الرياض 🕌`;
+
+      const fcmId = await messaging.send({
+        topic: 'all_users',
+        notification: { title, body },
+        data: {
+          type: 'prayer_azan',
+          prayer: prayer.key,
+          city: 'Riyadh',
+          click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        },
+        android: {
+          priority: 'high',
+          notification: {
+            channelId: 'saudi_news_prayer_v3',
+            sound: 'allahu_akbar_short',
+          },
+        },
+        apns: {
+          payload: {
+            aps: {
+              sound: 'allahu_akbar_short.mp3',
+              badge: 1,
+              contentAvailable: true,
+            },
+          },
+        },
+      });
+
+      await lockRef.update({ status: 'sent', fcmMessageId: fcmId });
+      console.log(`🕌 AZAN FCM SUCCESS [${prayer.key} ${prayerTime} Riyadh]: "${title}" (ID: ${fcmId})`);
+    }
+  } catch (err) {
+    console.error('⚠️ Riyadh Azan Scheduler error:', err.message);
+  }
+}
+
+function startRiyadhAzanScheduler() {
+  console.log('🕌 Starting Riyadh Azan Push Scheduler (Umm Al-Qura, Asia/Riyadh)...');
+  checkAndSendRiyadhAzan();
+  setInterval(checkAndSendRiyadhAzan, 30 * 1000);
+}
+
 // Start workers
 connectWebSocket();
 initNotificationQueueListener();
+startRiyadhAzanScheduler();
