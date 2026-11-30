@@ -253,14 +253,14 @@ async function processSingleTweet(tweet, isLive = true) {
         android: {
           priority: 'high',
           notification: {
-            channelId: 'fcm_foreground_channel',
-            sound: 'default'
+            channelId: 'saudi_news_general_v3',
+            sound: 'whatsapp'
           }
         },
         apns: {
           payload: {
             aps: {
-              sound: 'default',
+              sound: 'whatsapp.mp3',
               badge: 1,
               contentAvailable: true
             }
@@ -436,14 +436,14 @@ function initNotificationQueueListener() {
               android: {
                 priority: 'high',
                 notification: {
-                  channelId: 'fcm_foreground_channel',
-                  sound: 'default',
+                  channelId: 'saudi_news_general_v3',
+                  sound: 'whatsapp',
                 },
               },
               apns: {
                 payload: {
                   aps: {
-                    sound: 'default',
+                    sound: 'whatsapp.mp3',
                     badge: 1,
                     contentAvailable: true,
                   },
@@ -508,10 +508,10 @@ const server = http.createServer(async (req, res) => {
           },
           android: {
             priority: 'high',
-            notification: { channelId: 'fcm_foreground_channel', sound: 'default' }
+            notification: { channelId: 'saudi_news_general_v3', sound: 'whatsapp' }
           },
           apns: {
-            payload: { aps: { sound: 'default', badge: 1, contentAvailable: true } }
+            payload: { aps: { sound: 'whatsapp.mp3', badge: 1, contentAvailable: true } }
           }
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
